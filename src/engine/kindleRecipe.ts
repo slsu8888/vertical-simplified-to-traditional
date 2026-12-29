@@ -21,6 +21,8 @@ export interface OpfRecipeInput {
   ensureCssItem?: { id: string; href: string };
   /** Optional cover image item to add/replace */
   coverImage?: { id: string; href: string; mediaType: string };
+  /** Optional set of chapter idrefs to keep in <spine> when chapter range is trimmed */
+  allowedSpineIdrefs?: Set<string>;
 }
 
 export interface OpfRecipeOutput {
@@ -37,6 +39,10 @@ export function escapeXml(str: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
+}
+
+function stripCssComments(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//g, '');
 }
 
 /**
@@ -103,7 +109,8 @@ export function decodeBasicXmlEntities(text: string): string {
 }
 
 /**
- * Inspect stylesheets and XHTML <style>/inline styles to check if vertical-rl CSS already exists.
+ * Inspect stylesheets and XHTML <style>/inline styles (ignoring CSS comments)
+ * to check if vertical-rl CSS already exists.
  */
 export function detectExistingVerticalCss(
   cssFiles: Map<string, string>,
@@ -112,14 +119,14 @@ export function detectExistingVerticalCss(
   const matchedFiles: string[] = [];
 
   for (const [path, content] of cssFiles.entries()) {
-    if (VERTICAL_CSS_REGEX.test(content)) {
+    if (VERTICAL_CSS_REGEX.test(stripCssComments(content))) {
       matchedFiles.push(path);
     }
   }
 
   for (const [path, content] of xhtmlFiles.entries()) {
     const styleBlocks = content.match(/<style\b[^>]*>[\s\S]*?<\/style>/gi) ?? [];
-    const hasInStyle = styleBlocks.some((block) => VERTICAL_CSS_REGEX.test(block));
+    const hasInStyle = styleBlocks.some((block) => VERTICAL_CSS_REGEX.test(stripCssComments(block)));
     const hasInline = /style\s*=\s*["'][^"']*writing-mode\s*:\s*vertical-rl/i.test(content);
     if (hasInStyle || hasInline) {
       matchedFiles.push(path);
@@ -143,30 +150,43 @@ export function applyKindleOpfRecipe(input: OpfRecipeInput): OpfRecipeOutput {
   let opf = input.opfXml;
   const isVertical = input.direction === 'vertical';
   const useKindle = isVertical && input.kindleRecipe.enabled;
+  const isEpub3 = /<package\b[^>]*\bversion\s*=\s*["']3/i.test(opf);
 
   // 1. Determine target language
   const targetLang =
     useKindle && input.kindleRecipe.setLanguageZhHant
       ? 'zh-hant'
-      : (input.language?.trim() || 'zh-hant');
+      : input.language?.trim() || 'zh-hant';
 
-  // Update xml:lang on <package> if present
-  opf = opf.replace(/(<package\b[^>]*\bxml:lang\s*=\s*["'])([^"']+)(["'])/i, `$1${targetLang}$3`);
+  // Update or add xml:lang on <package>
+  opf = opf.replace(/<package\b([^>]*)>/i, (_full, attrs: string) => {
+    if (/\bxml:lang\s*=\s*["'][^"']*["']/i.test(attrs)) {
+      const updated = attrs.replace(
+        /\bxml:lang\s*=\s*["'][^"']*["']/i,
+        `xml:lang="${escapeXml(targetLang)}"`,
+      );
+      return `<package${updated}>`;
+    }
+    return `<package${attrs} xml:lang="${escapeXml(targetLang)}">`;
+  });
 
   // Update or insert <dc:language>
   if (/<dc:language\b[^>]*>[\s\S]*?<\/dc:language>/i.test(opf)) {
     let replacedFirst = false;
-    opf = opf.replace(/<dc:language\b([^>]*)>[\s\S]*?<\/dc:language>/gi, (match, attrs: string) => {
-      if (!replacedFirst) {
-        replacedFirst = true;
-        return `<dc:language${attrs}>${escapeXml(targetLang)}</dc:language>`;
-      }
-      // Remove duplicate conflicting Simplified/Chinese language declarations
-      if (/zh/i.test(match)) {
-        return '';
-      }
-      return match;
-    });
+    opf = opf.replace(
+      /([ \t]*)<dc:language\b([^>]*)>[\s\S]*?<\/dc:language>(\r?\n?)/gi,
+      (match, indent: string, attrs: string, nl: string) => {
+        if (!replacedFirst) {
+          replacedFirst = true;
+          return `${indent}<dc:language${attrs}>${escapeXml(targetLang)}</dc:language>${nl}`;
+        }
+        // Remove duplicate conflicting Chinese language declarations cleanly (including newline)
+        if (/zh/i.test(match)) {
+          return '';
+        }
+        return match;
+      },
+    );
   } else {
     opf = insertIntoMetadata(opf, `    <dc:language>${escapeXml(targetLang)}</dc:language>`);
   }
@@ -248,7 +268,7 @@ export function applyKindleOpfRecipe(input: OpfRecipeInput): OpfRecipeOutput {
     }
   }
 
-  // 3. Spine page-progression-direction
+  // 3. Spine page-progression-direction (+ optional chapter range filtering)
   const targetSpineDir = isVertical
     ? useKindle && !input.kindleRecipe.keepSpineRtl
       ? 'ltr'
@@ -265,6 +285,20 @@ export function applyKindleOpfRecipe(input: OpfRecipeInput): OpfRecipeOutput {
     }
     return `<spine${attrs} page-progression-direction="${targetSpineDir}">`;
   });
+
+  if (input.allowedSpineIdrefs) {
+    const allowed = input.allowedSpineIdrefs;
+    opf = opf.replace(
+      /(<spine\b[^>]*>)([\s\S]*?)(<\/spine>)/i,
+      (_full, open: string, body: string, close: string) => {
+        const filtered = body.replace(
+          /[ \t]*<itemref\b[^>]*\bidref\s*=\s*["']([^"']+)["'][^>]*\/?>\r?\n?/gi,
+          (line, idref: string) => (allowed.has(idref) ? line : ''),
+        );
+        return `${open}${filtered}${close}`;
+      },
+    );
+  }
 
   // 4. Optional CSS manifest item (only when needed for originally horizontal EPUB)
   if (input.ensureCssItem) {
@@ -285,9 +319,10 @@ export function applyKindleOpfRecipe(input: OpfRecipeInput): OpfRecipeOutput {
     opf = opf.replace(/[ \t]*<meta\b[^>]*\bname\s*=\s*["']cover["'][^>]*\/>\r?\n?/gi, '');
     opf = insertIntoMetadata(opf, `    <meta name="cover" content="${escapeXml(id)}"/>`);
 
-    // Add or update manifest item
+    // Add or update manifest item (properties="cover-image" only on EPUB 3 for EPUBCheck compliance)
     const idRegex = new RegExp(`<item\\b[^>]*\\bid\\s*=\\s*["']${escapeRegex(id)}["'][^>]*/>`, 'i');
-    const newItemTag = `    <item id="${escapeXml(id)}" href="${escapeXml(href)}" media-type="${escapeXml(mediaType)}" properties="cover-image"/>`;
+    const propAttr = isEpub3 ? ' properties="cover-image"' : '';
+    const newItemTag = `    <item id="${escapeXml(id)}" href="${escapeXml(href)}" media-type="${escapeXml(mediaType)}"${propAttr}/>`;
     if (idRegex.test(opf)) {
       opf = opf.replace(idRegex, newItemTag.trim());
     } else {
@@ -327,25 +362,20 @@ export function buildKindleVerificationReport(params: {
   const isVertical = options.direction === 'vertical';
   const enabled = isVertical && options.kindleRecipe.enabled;
 
-  const spineExpected = isVertical && options.kindleRecipe.keepSpineRtl ? 'rtl' : isVertical ? 'rtl' : 'ltr';
+  // When Kindle recipe is enabled, all 4 rules are audited against the exact Kindle spec
+  const spineExpected = isVertical ? 'rtl' : 'ltr';
   const spineActual = inspected.spineDirection ?? '(未設定)';
   const spinePassed = spineActual === spineExpected;
 
-  const metaExpected =
-    enabled && options.kindleRecipe.addHorizontalRlMeta
-      ? 'horizontal-rl'
-      : isVertical
-        ? 'vertical-rl'
-        : '(橫排不需設定)';
+  const metaExpected = enabled ? 'horizontal-rl' : isVertical ? 'vertical-rl' : '(橫排不需設定)';
   const metaActual = inspected.primaryWritingMode ?? '(未設定)';
-  const metaPassed =
-    enabled && options.kindleRecipe.addHorizontalRlMeta
-      ? metaActual === 'horizontal-rl'
-      : !isVertical
-        ? metaActual !== 'vertical-rl'
-        : true;
+  const metaPassed = enabled
+    ? metaActual === 'horizontal-rl'
+    : !isVertical
+      ? metaActual !== 'vertical-rl'
+      : metaActual === 'vertical-rl';
 
-  const langExpected = enabled && options.kindleRecipe.setLanguageZhHant ? 'zh-hant' : (options.metadata.language || 'zh-hant');
+  const langExpected = enabled ? 'zh-hant' : options.metadata.language || 'zh-hant';
   const langActual = inspected.language ?? '(未設定)';
   const langPassed = langActual.toLowerCase() === langExpected.toLowerCase();
 
@@ -370,14 +400,12 @@ export function buildKindleVerificationReport(params: {
     {
       key: 'meta',
       label: '加 horizontal-rl meta',
-      expected:
-        enabled && options.kindleRecipe.addHorizontalRlMeta
-          ? '<meta name="primary-writing-mode" content="horizontal-rl"/>'
-          : metaExpected,
-      actual:
-        inspected.primaryWritingMode
-          ? `<meta name="primary-writing-mode" content="${inspected.primaryWritingMode}"/>`
-          : '(未設定)',
+      expected: enabled
+        ? '<meta name="primary-writing-mode" content="horizontal-rl"/>'
+        : metaExpected,
+      actual: inspected.primaryWritingMode
+        ? `<meta name="primary-writing-mode" content="${inspected.primaryWritingMode}"/>`
+        : '(未設定)',
       passed: metaPassed,
       detail: 'Send to Kindle 轉檔關鍵標記，避免繁中直排在 Kindle 跑版或字型異常。',
     },
@@ -392,7 +420,9 @@ export function buildKindleVerificationReport(params: {
     {
       key: 'css',
       label: 'CSS 直排不動',
-      expected: isVertical ? 'writing-mode: vertical-rl（原書直排 CSS 不動）' : 'writing-mode: horizontal-tb',
+      expected: isVertical
+        ? 'writing-mode: vertical-rl（原書直排 CSS 不動）'
+        : 'writing-mode: horizontal-tb',
       actual: cssActual,
       passed: cssPassed,
       detail: cssUntouchedFromSource
@@ -431,8 +461,9 @@ export function extractOpfKeySnippet(opfXml: string): string {
   const langMatch = opfXml.match(/<dc:language\b[^>]*>[\s\S]*?<\/dc:language>/i);
   if (langMatch) lines.push(`    ${langMatch[0].trim()}`);
 
-  const modeMatch =
-    opfXml.match(/<meta\b[^>]*primary-writing-mode[^>]*\/?>(?:[\s\S]*?<\/meta>)?/i);
+  const modeMatch = opfXml.match(
+    /<meta\b[^>]*primary-writing-mode[^>]*\/?>(?:[\s\S]*?<\/meta>)?/i,
+  );
   if (modeMatch) lines.push(`    ${modeMatch[0].trim()}`);
 
   const coverMeta = opfXml.match(/<meta\b[^>]*\bname\s*=\s*["']cover["'][^>]*\/>/i);

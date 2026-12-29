@@ -878,7 +878,11 @@ async function handleIncomingFile(file: File) {
     state.mode = 'font';
     updateModeUI();
     try {
-      state.fontFile = await loadCustomFont(file);
+      const nextFont = await loadCustomFont(file);
+      if (state.fontFile?.objectUrl) {
+        URL.revokeObjectURL(state.fontFile.objectUrl);
+      }
+      state.fontFile = nextFont;
       state.fontDisplayName = file.name.replace(/\.[^.]+$/, '');
       const nameInp = document.getElementById('inp-font-name') as HTMLInputElement | null;
       if (nameInp) nameInp.value = state.fontDisplayName;
@@ -1332,7 +1336,10 @@ function renderStep4Validation() {
               <span class="ambiguous-char">「${escapeHtml(item.simplified)}」→ ${escapeHtml(item.candidates.join(' / '))}</span>
               <span class="ambiguous-count">出現 ${item.count} 處</span>
             </div>
-            <div class="ambiguous-note">${escapeHtml(item.note)}</div>
+            <div class="ambiguous-note" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span>${escapeHtml(item.note)}</span>
+              <button type="button" class="btn-link btn-quick-dict" data-simp="${escapeHtml(item.simplified)}" data-cand="${escapeHtml(item.candidates[0] ?? item.simplified)}" style="font-size:0.75rem;white-space:nowrap;">+ 加入自訂字典</button>
+            </div>
             ${item.examples
               .slice(0, 2)
               .map(
@@ -1360,6 +1367,25 @@ function renderStep4Validation() {
   }
 
   container.innerHTML = statsHtml + kindleAuditHtml + readerPreviewHtml + ambiguousHtml;
+
+  // Bind quick-add custom dictionary buttons
+  container.querySelectorAll<HTMLButtonElement>('.btn-quick-dict').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const simp = btn.dataset.simp ?? '';
+      const cand = btn.dataset.cand ?? simp;
+      const details = document.getElementById('acc-dict') as HTMLDetailsElement | null;
+      const textarea = document.getElementById('txt-custom-dict') as HTMLTextAreaElement | null;
+      if (details) details.open = true;
+      if (textarea) {
+        const prefix = textarea.value.trim() ? `${textarea.value.trimEnd()}\n` : '';
+        const template = `${simp}>${cand}`;
+        textarea.value = `${prefix}${template}`;
+        state.options.customDictionaryText = textarea.value;
+        textarea.focus();
+        textarea.setSelectionRange(prefix.length, textarea.value.length);
+      }
+    });
+  });
 
   // Bind preview chapter selector
   const selCh = document.getElementById('sel-preview-ch') as HTMLSelectElement | null;
@@ -1409,7 +1435,7 @@ function renderStep5Download() {
   resultBox.innerHTML = `
     <div class="result-card">
       <div class="result-head">
-        <span class="result-title">✓ 轉換完成，已產生書檔</span>
+        <span class="result-title">✓ 轉換完成，已開始下載至「下載（Downloads）」資料夾</span>
         <span style="font-size:0.78rem;color:var(--ink-muted);">${formatBytes(res.blob.size)}</span>
       </div>
       <p class="result-meta">

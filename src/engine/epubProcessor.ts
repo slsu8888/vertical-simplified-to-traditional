@@ -26,6 +26,18 @@ import {
 } from './kindleRecipe.ts';
 import { generateCoverBlob } from './coverGenerator.ts';
 
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function safeDecodeUriComponent(str: string): string {
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
 function getDirName(path: string): string {
   const idx = path.lastIndexOf('/');
   return idx === -1 ? '' : path.slice(0, idx + 1);
@@ -125,6 +137,7 @@ function decodeHtmlEntities(s: string): string {
 /**
  * Safely convert text nodes inside XML/XHTML without corrupting tags, attributes,
  * <style>, <script>, XML declarations, CDATA, or XML entities.
+ * Ensures tate-chu-yoko <span> tags are ONLY inserted inside <body> prose (never in <title>, <head>, <code>, <pre>).
  */
 export function convertXmlTextNodes(
   xml: string,
@@ -149,6 +162,10 @@ export function convertXmlTextNodes(
     /(<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<!DOCTYPE[^>]*>|<style\b[^>]*>[\s\S]*?<\/style>|<script\b[^>]*>[\s\S]*?<\/script>|<[^>]+>)/gi;
 
   const parts = xml.split(tokenRegex);
+  let inBody = false;
+  let excludedDepth = 0;
+  const EXCLUDED_TCY_TAGS = new Set(['title', 'head', 'code', 'pre', 'rt', 'svg', 'math']);
+
   const convertedParts = parts.map((part, idx) => {
     if (!part) return '';
     // Odd indices are matched XML tokens (tags / comments / style / script / PI)
@@ -156,8 +173,28 @@ export function convertXmlTextNodes(
       if (opts?.targetLanguage && /^<html\b/i.test(part)) {
         return updateHtmlLangAttributes(part, opts.targetLanguage);
       }
+      // Track <body> and excluded container tags for safe tate-chu-yoko insertion
+      if (/^<body\b/i.test(part) && !/\/>$/.test(part)) {
+        inBody = true;
+      } else if (/^<\/body\b/i.test(part)) {
+        inBody = false;
+      } else {
+        const openMatch = part.match(/^<([a-zA-Z][\w:-]*)\b/);
+        const closeMatch = part.match(/^<\/([a-zA-Z][\w:-]*)\b/);
+        if (openMatch && !/\/>$/.test(part)) {
+          if (EXCLUDED_TCY_TAGS.has(openMatch[1].toLowerCase())) {
+            excludedDepth += 1;
+          }
+        } else if (closeMatch) {
+          if (EXCLUDED_TCY_TAGS.has(closeMatch[1].toLowerCase()) && excludedDepth > 0) {
+            excludedDepth -= 1;
+          }
+        }
+      }
       return part;
     }
+
+    const canWrapTcy = Boolean(opts?.wrapTateChuYoko && inBody && excludedDepth === 0);
 
     // Text node: convert only non-entity chunks, optionally converting punctuation entities
     const entitySplit = part.split(/(&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][\w.-]*);)/g);
@@ -204,7 +241,7 @@ export function convertXmlTextNodes(
         customDictHits += res.customDictHits;
         // Escape any raw < or > or & introduced by custom dictionary
         const safe = res.text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        if (opts?.wrapTateChuYoko) {
+        if (canWrapTcy) {
           return safe.replace(/(?<![0-9A-Za-z])(\d{2})(?![0-9A-Za-z])/g, '<span class="tcy">$1</span>');
         }
         return safe;
@@ -281,6 +318,7 @@ export function loadTxtFromBuffer(arrayBuffer: ArrayBuffer, fileName: string): L
 interface ManifestItem {
   id: string;
   href: string;
+  rawHref: string;
   mediaType: string;
   properties: string;
 }
@@ -292,11 +330,17 @@ function parseManifestItems(opfXml: string): ManifestItem[] {
   while ((match = itemRegex.exec(opfXml)) !== null) {
     const attrs = match[1];
     const id = attrs.match(/\bid\s*=\s*["']([^"']+)["']/i)?.[1] ?? '';
-    const href = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1] ?? '';
+    const rawHref = attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1] ?? '';
     const mediaType = attrs.match(/\bmedia-type\s*=\s*["']([^"']+)["']/i)?.[1] ?? '';
     const properties = attrs.match(/\bproperties\s*=\s*["']([^"']+)["']/i)?.[1] ?? '';
-    if (id && href) {
-      items.push({ id, href: decodeURIComponent(href), mediaType, properties });
+    if (id && rawHref) {
+      items.push({
+        id,
+        href: safeDecodeUriComponent(rawHref),
+        rawHref,
+        mediaType,
+        properties,
+      });
     }
   }
   return items;
@@ -330,6 +374,18 @@ function findCoverItemInManifest(opfXml: string, manifest: ManifestItem[]): Mani
   return manifest.find((i) => /^image\//i.test(i.mediaType) && /cover/i.test(i.id + i.href)) ?? null;
 }
 
+function findZipEntry(zip: JSZip, opfDir: string, item: ManifestItem): { path: string; entry: JSZip.JSZipObject } | null {
+  const decodedPath = joinPath(opfDir, item.href);
+  const decodedEntry = zip.file(decodedPath);
+  if (decodedEntry) return { path: decodedPath, entry: decodedEntry };
+
+  const rawPath = joinPath(opfDir, item.rawHref);
+  const rawEntry = zip.file(rawPath);
+  if (rawEntry) return { path: rawPath, entry: rawEntry };
+
+  return null;
+}
+
 export async function loadEpubFromBuffer(
   arrayBuffer: ArrayBuffer,
   fileName: string,
@@ -346,8 +402,8 @@ export async function loadEpubFromBuffer(
   if (!rootfileMatch) {
     throw new Error('無法在 container.xml 中找到 OPF 路徑。');
   }
-  const opfPath = normalizePath(rootfileMatch[1]);
-  const opfEntry = zip.file(opfPath);
+  const opfPath = normalizePath(safeDecodeUriComponent(rootfileMatch[1]));
+  const opfEntry = zip.file(opfPath) ?? zip.file(normalizePath(rootfileMatch[1]));
   if (!opfEntry) {
     throw new Error(`找不到 OPF 檔案：${opfPath}`);
   }
@@ -365,9 +421,9 @@ export async function loadEpubFromBuffer(
   let imageCount = 0;
 
   for (const item of manifest) {
-    const fullPath = joinPath(opfDir, item.href);
-    const entry = zip.file(fullPath);
-    if (!entry) continue;
+    const located = findZipEntry(zip, opfDir, item);
+    if (!located) continue;
+    const { path: fullPath, entry } = located;
     if (/css/i.test(item.mediaType) || fullPath.toLowerCase().endsWith('.css')) {
       cssFiles.set(fullPath, await entry.async('string'));
     } else if (/html|xhtml/i.test(item.mediaType) || /\.(?:xhtml|html|htm)$/i.test(fullPath)) {
@@ -383,10 +439,9 @@ export async function loadEpubFromBuffer(
   let originalCoverDataUrl: string | null = null;
   const coverItem = findCoverItemInManifest(rawOpfXml, manifest);
   if (coverItem) {
-    const coverPath = joinPath(opfDir, coverItem.href);
-    const coverEntry = zip.file(coverPath);
-    if (coverEntry) {
-      const base64 = await coverEntry.async('base64');
+    const locatedCover = findZipEntry(zip, opfDir, coverItem);
+    if (locatedCover) {
+      const base64 = await locatedCover.entry.async('base64');
       originalCoverDataUrl = `data:${coverItem.mediaType || 'image/jpeg'};base64,${base64}`;
     }
   }
@@ -397,11 +452,12 @@ export async function loadEpubFromBuffer(
   for (const idref of spineIds) {
     const item = manifestById.get(idref);
     if (!item) continue;
-    const fullPath = joinPath(opfDir, item.href);
-    const xhtml = xhtmlFiles.get(fullPath);
+    const located = findZipEntry(zip, opfDir, item);
+    if (!located) continue;
+    const xhtml = xhtmlFiles.get(located.path);
     if (!xhtml) continue;
     const text = extractPlainTextFromXhtml(xhtml);
-    if (!text && chapters.length === 0 && /cover/i.test(fullPath + idref)) {
+    if (!text && chapters.length === 0 && /cover/i.test(located.path + idref)) {
       // Skip blank cover wrapper page from text chapter list
       continue;
     }
@@ -413,7 +469,7 @@ export async function loadEpubFromBuffer(
       title,
       originalTitle: title,
       text,
-      epubPath: fullPath,
+      epubPath: located.path,
     });
   }
 
@@ -475,7 +531,7 @@ export function analyzeBook(book: LoadedBook, options: ConversionOptions): BookA
   let punctuationFixes = 0;
   let customDictHits = 0;
 
-  const convertedPairs: Array<{ title: string; originalText: string; convertedText: string }> = [];
+  const chapterPairs: Array<{ title: string; originalText: string; convertedText: string }> = [];
   const previewChapters: Array<{ title: string; paragraphs: string[] }> = [];
 
   for (let i = 0; i < chapters.length; i += 1) {
@@ -487,7 +543,7 @@ export function analyzeBook(book: LoadedBook, options: ConversionOptions): BookA
     punctuationFixes += convBody.punctuationFixes;
     customDictHits += convBody.customDictHits;
 
-    convertedPairs.push({
+    chapterPairs.push({
       title: convTitle,
       originalText: ch.text,
       convertedText: convBody.text,
@@ -503,7 +559,11 @@ export function analyzeBook(book: LoadedBook, options: ConversionOptions): BookA
     }
   }
 
-  const ambiguousItems = scanAmbiguousCharacters(convertedPairs);
+  // Pass exact snippet converter so before/after never drift when Taiwan phrase length changes
+  const ambiguousItems = scanAmbiguousCharacters(
+    chapterPairs,
+    (snippet) => convertTextPipeline(snippet, cfg).text,
+  );
 
   // Build simulated OPF to preview Kindle verification status live
   const baseOpf =
@@ -751,6 +811,7 @@ export async function convertBook(
 
   checkAbort();
   onProgress?.(5, '準備轉換字典與設定…');
+  await yieldToEventLoop();
 
   const cfg = buildTextConfig(options);
   const rawTitle = options.metadata.title.trim() || book.title;
@@ -758,14 +819,24 @@ export async function convertBook(
   const convertedTitle = convertTextPipeline(rawTitle, cfg).text;
   const convertedAuthor = convertTextPipeline(rawAuthor, cfg).text;
   const safeBaseName = sanitizeFileName(convertedTitle || book.fileName.replace(/\.[^.]+$/, ''));
-  const suffix = options.direction === 'vertical'
-    ? options.kindleRecipe.enabled && options.outputFormat === 'epub'
-      ? '_繁中直排_Kindle'
-      : '_繁中直排'
-    : '_繁中橫排';
+  const suffix =
+    options.direction === 'vertical'
+      ? options.kindleRecipe.enabled && options.outputFormat === 'epub'
+        ? '_繁中直排_Kindle'
+        : '_繁中直排'
+      : '_繁中橫排';
 
   if (options.outputFormat === 'txt') {
-    return exportAsTxt(book, options, cfg, convertedTitle, convertedAuthor, `${safeBaseName}${suffix}.txt`, onProgress, checkAbort);
+    return exportAsTxt(
+      book,
+      options,
+      cfg,
+      convertedTitle,
+      convertedAuthor,
+      `${safeBaseName}${suffix}.txt`,
+      onProgress,
+      checkAbort,
+    );
   }
 
   if (options.outputFormat === 'pdf') {
@@ -849,6 +920,26 @@ async function convertExistingEpub(
       : null;
   const addonCssFullPath = addonCssRelHref ? joinPath(opfDir, addonCssRelHref) : null;
 
+  // Determine whether user trimmed chapter range
+  const effectiveChapters = getEffectiveChapters(book, options);
+  const isChapterRangeTrimmed =
+    options.layout.chapterStart > 1 ||
+    (options.layout.chapterEnd !== null && options.layout.chapterEnd < book.chapters.length);
+
+  let allowedSpineIdrefs: Set<string> | undefined;
+  if (isChapterRangeTrimmed) {
+    const manifest = parseManifestItems(epubInfo.rawOpfXml);
+    const spineIds = parseSpineIdrefs(epubInfo.rawOpfXml);
+    const chapterIdSet = new Set(book.chapters.map((c) => c.id));
+    const selectedChapterIds = new Set(effectiveChapters.map((c) => c.id));
+    // Keep non-chapter spine items (e.g. cover page) plus selected chapter range
+    allowedSpineIdrefs = new Set(
+      spineIds.filter((id) => !chapterIdSet.has(id) || selectedChapterIds.has(id)),
+    );
+    // Keep manifest check safe
+    void manifest;
+  }
+
   let totalChars = 0;
   let changedChars = 0;
   let punctuationFixes = 0;
@@ -856,7 +947,22 @@ async function convertExistingEpub(
 
   // Resolve cover replacement if user chose auto/upload
   const newCover = await resolveCoverAsset(book, convertedTitle, convertedAuthor, options);
-  const newCoverRelHref = newCover ? `images/cover-generated.${newCover.extension}` : null;
+  const origManifest = parseManifestItems(epubInfo.rawOpfXml);
+  const existingCoverItem = findCoverItemInManifest(epubInfo.rawOpfXml, origManifest);
+  const existingCoverFullPath = existingCoverItem
+    ? findZipEntry(srcZip, opfDir, existingCoverItem)?.path ?? null
+    : null;
+
+  // If replacing an existing cover with matching media type, overwrite in-place so existing cover.xhtml updates automatically
+  const overwriteCoverInPlace = Boolean(
+    newCover &&
+      existingCoverItem &&
+      existingCoverFullPath &&
+      existingCoverItem.mediaType.toLowerCase() === newCover.mediaType.toLowerCase(),
+  );
+
+  const newCoverRelHref =
+    newCover && !overwriteCoverInPlace ? `images/cover-generated.${newCover.extension}` : null;
   const newCoverFullPath = newCoverRelHref ? joinPath(opfDir, newCoverRelHref) : null;
 
   const entries = Object.values(srcZip.files).filter((f) => !f.dir && f.name !== 'mimetype');
@@ -872,10 +978,17 @@ async function convertExistingEpub(
 
     if (i % 4 === 0 || i === totalFiles - 1) {
       onProgress?.(10 + Math.round(((i + 1) / totalFiles) * 72), `正在處理：${name}`);
+      await yieldToEventLoop();
     }
 
     if (name === epubInfo.opfPath) {
       // Convert metadata strings + apply Kindle OPF recipe later
+      continue;
+    }
+
+    // In-place cover image replacement
+    if (overwriteCoverInPlace && newCover && name === existingCoverFullPath) {
+      outZip.file(name, newCover.bytes, { compression: 'DEFLATE' });
       continue;
     }
 
@@ -891,13 +1004,19 @@ async function convertExistingEpub(
       const rawHtml = await entry.async('string');
       totalChars += extractPlainTextFromXhtml(rawHtml).length;
 
-      const cssLinkForThisFile =
-        addonCssFullPath ? relativePath(getDirName(name), addonCssFullPath) : undefined;
+      const cssLinkForThisFile = addonCssFullPath
+        ? relativePath(getDirName(name), addonCssFullPath)
+        : undefined;
+
+      // Only wrap .tcy when we inject stylesheet defining .tcy (never inject undefined .tcy when CSS 直排不動)
+      const wrapTcy = Boolean(
+        isVertical && options.layout.tateChuYoko && !keepExistingVerticalCssUntouched && addonCssFullPath,
+      );
 
       const converted = convertXmlTextNodes(rawHtml, cfg, {
         targetLanguage: targetLang,
         injectCssHref: cssLinkForThisFile,
-        wrapTateChuYoko: isVertical && options.layout.tateChuYoko,
+        wrapTateChuYoko: wrapTcy,
       });
       changedChars += converted.changedChars;
       punctuationFixes += converted.punctuationFixes;
@@ -928,7 +1047,7 @@ async function convertExistingEpub(
     outZip.file(addonCssFullPath, cssText, { compression: 'DEFLATE' });
   }
 
-  // Write replacement cover image if generated/uploaded
+  // Write replacement cover image if generated/uploaded and not overwritten in-place
   if (newCover && newCoverFullPath) {
     outZip.file(newCoverFullPath, newCover.bytes, { compression: 'DEFLATE' });
   }
@@ -950,19 +1069,19 @@ async function convertExistingEpub(
     title: convertedTitle,
     author: convertedAuthor,
     publisher: options.metadata.publisher.trim() || convertTextPipeline(book.publisher, cfg).text,
-    ensureCssItem: addonCssRelHref
-      ? { id: 'kindle-addon-css', href: addonCssRelHref }
-      : undefined,
+    ensureCssItem: addonCssRelHref ? { id: 'kindle-addon-css', href: addonCssRelHref } : undefined,
     coverImage:
       newCover && newCoverRelHref
         ? { id: 'cover-image-generated', href: newCoverRelHref, mediaType: newCover.mediaType }
         : undefined,
+    allowedSpineIdrefs,
   });
 
   outZip.file(epubInfo.opfPath, opfApplied.opfXml, { compression: 'DEFLATE' });
 
   checkAbort?.();
   onProgress?.(88, '正在封裝 EPUB 與執行 Kindle 配方校驗…');
+  await yieldToEventLoop();
 
   const blob = await outZip.generateAsync({
     type: 'blob',
@@ -985,7 +1104,7 @@ async function convertExistingEpub(
     outputFileName,
     mimeType: 'application/epub+zip',
     stats: {
-      chapterCount: book.chapters.length,
+      chapterCount: effectiveChapters.length,
       totalChars,
       changedChars,
       punctuationFixes,
@@ -1077,7 +1196,11 @@ async function buildNewEpubFromTxt(
     checkAbort?.();
     const ch = chapters[i];
     if (i % 5 === 0 || i === chapters.length - 1) {
-      onProgress?.(12 + Math.round(((i + 1) / chapters.length) * 68), `排版章節 (${i + 1}/${chapters.length})…`);
+      onProgress?.(
+        12 + Math.round(((i + 1) / chapters.length) * 68),
+        `排版章節 (${i + 1}/${chapters.length})…`,
+      );
+      await yieldToEventLoop();
     }
 
     const convTitleRes = convertTextPipeline(ch.title, cfg);
@@ -1098,7 +1221,10 @@ async function buildNewEpubFromTxt(
       .map((p) => {
         let escaped = escapeXml(p);
         if (options.direction === 'vertical' && options.layout.tateChuYoko) {
-          escaped = escaped.replace(/(?<![0-9A-Za-z])(\d{2})(?![0-9A-Za-z])/g, '<span class="tcy">$1</span>');
+          escaped = escaped.replace(
+            /(?<![0-9A-Za-z])(\d{2})(?![0-9A-Za-z])/g,
+            '<span class="tcy">$1</span>',
+          );
         }
         return `    <p>${escaped}</p>`;
       });
@@ -1207,6 +1333,7 @@ ${navPoints}
 
   checkAbort?.();
   onProgress?.(90, '正在封裝 EPUB 與執行 Kindle 配方校驗…');
+  await yieldToEventLoop();
 
   const blob = await outZip.generateAsync({
     type: 'blob',
@@ -1278,7 +1405,13 @@ async function exportAsTxt(
     blocks.push('');
     blocks.push(b.text);
     blocks.push('');
-    onProgress?.(15 + Math.round(((i + 1) / chapters.length) * 80), `轉換章節 (${i + 1}/${chapters.length})…`);
+    if (i % 5 === 0 || i === chapters.length - 1) {
+      onProgress?.(
+        15 + Math.round(((i + 1) / chapters.length) * 80),
+        `轉換章節 (${i + 1}/${chapters.length})…`,
+      );
+      await yieldToEventLoop();
+    }
   }
 
   const content = blocks.join('\n').trim() + '\n';
@@ -1343,7 +1476,13 @@ async function exportAsPrintablePdfHtml(
       .join('\n');
 
     sections.push(`<section class="chapter"><h2>${escapeXml(t.text)}</h2>\n${paras}\n</section>`);
-    onProgress?.(15 + Math.round(((i + 1) / chapters.length) * 80), `產生列印排版 (${i + 1}/${chapters.length})…`);
+    if (i % 5 === 0 || i === chapters.length - 1) {
+      onProgress?.(
+        15 + Math.round(((i + 1) / chapters.length) * 80),
+        `產生列印排版 (${i + 1}/${chapters.length})…`,
+      );
+      await yieldToEventLoop();
+    }
   }
 
   const html = `<!DOCTYPE html>

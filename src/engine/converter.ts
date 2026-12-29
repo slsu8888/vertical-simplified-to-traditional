@@ -58,6 +58,45 @@ export function applyCustomDictionary(
 }
 
 /**
+ * Protect pre-OpenCC custom dictionary matches with private-use placeholders so
+ * Simplified-source rules (e.g., `范闲>范閑`) work seamlessly without being altered by OpenCC.
+ */
+function protectCustomDictBeforeOpenCc(
+  text: string,
+  entries: CustomDictEntry[],
+): { text: string; tokens: Map<string, string>; hits: number } {
+  const tokens = new Map<string, string>();
+  if (!entries.length || !text) return { text, tokens, hits: 0 };
+
+  let out = text;
+  let hits = 0;
+  let tokenIdx = 0;
+
+  for (const { from, to } of entries) {
+    if (!out.includes(from)) continue;
+    const placeholder = `\uE000CD${tokenIdx}\uE001`;
+    tokenIdx += 1;
+    const parts = out.split(from);
+    hits += parts.length - 1;
+    out = parts.join(placeholder);
+    tokens.set(placeholder, to);
+  }
+
+  return { text: out, tokens, hits };
+}
+
+function restoreProtectedTokens(text: string, tokens: Map<string, string>): string {
+  if (tokens.size === 0) return text;
+  let out = text;
+  for (const [placeholder, replacement] of tokens.entries()) {
+    if (out.includes(placeholder)) {
+      out = out.split(placeholder).join(replacement);
+    }
+  }
+  return out;
+}
+
+/**
  * Convert Mainland/Western quotes & punctuation to Taiwan publishing conventions
  * while carefully avoiding corruption of English words, URLs, or numbers.
  */
@@ -104,7 +143,7 @@ export function convertTaiwanPunctuation(
   }
 
   if (opts.normalizeEllipsisAndDash) {
-    // Normalize 3+ ASCII dots or Chinese full-stops to standard 6-dot ellipsis ……
+    // Normalize 3+ ASCII dots to standard 6-dot ellipsis ……
     text = text.replace(/\.{3,6}/g, () => {
       fixes += 1;
       return '……';
@@ -147,7 +186,7 @@ export function convertTaiwanPunctuation(
   }
 
   if (opts.trimExtraSpaces) {
-    // Remove accidental spaces between two CJK characters or before CJK punctuation
+    // Remove accidental spaces between CJK characters and CJK punctuation
     text = text.replace(/([\u4e00-\u9fff])[ \t]+([，。！？；：、」』》〉）])/g, (_m, a: string, b: string) => {
       fixes += 1;
       return `${a}${b}`;
@@ -186,6 +225,16 @@ export function convertTextPipeline(input: string, cfg: TextConvertConfig): Text
   let punctuationFixes = 0;
   let customDictHits = 0;
 
+  // Step A: Protect pre-OpenCC custom dictionary matches (supports Simplified source terms like `范闲>范閑`)
+  let protectedTokens = new Map<string, string>();
+  if (cfg.customDict.length > 0 && cfg.convertToTraditional) {
+    const pre = protectCustomDictBeforeOpenCc(current, cfg.customDict);
+    current = pre.text;
+    protectedTokens = pre.tokens;
+    customDictHits += pre.hits;
+  }
+
+  // Step B: OpenCC Simplified -> Traditional (Taiwan phrases or characters)
   if (cfg.convertToTraditional) {
     const converter = getOpenCcConverter(cfg.useTaiwanPhrases);
     const converted = converter(current);
@@ -193,16 +242,23 @@ export function convertTextPipeline(input: string, cfg: TextConvertConfig): Text
     current = converted;
   }
 
+  // Step C: Taiwan punctuation normalization
   if (cfg.convertTaiwanPunctuation) {
     const punct = convertTaiwanPunctuation(current, cfg.punctuation);
     current = punct.text;
     punctuationFixes = punct.fixes;
   }
 
+  // Step D: Post-OpenCC custom dictionary (supports post-conversion Traditional rules like `範閑>范閑`)
   if (cfg.customDict.length > 0) {
-    const custom = applyCustomDictionary(current, cfg.customDict);
-    current = custom.text;
-    customDictHits = custom.hits;
+    const post = applyCustomDictionary(current, cfg.customDict);
+    current = post.text;
+    customDictHits += post.hits;
+  }
+
+  // Restore pre-protected custom dictionary replacements last so neither OpenCC nor post-rules alter them
+  if (protectedTokens.size > 0) {
+    current = restoreProtectedTokens(current, protectedTokens);
   }
 
   return {
@@ -422,7 +478,8 @@ const AMBIGUOUS_RULES: AmbiguousRule[] = [
 ];
 
 export function scanAmbiguousCharacters(
-  chapters: Array<{ title: string; originalText: string; convertedText: string }>,
+  chapters: Array<{ title: string; originalText: string; convertedText?: string }>,
+  convertSnippet?: (snippet: string) => string,
   maxExamplesPerChar = 3,
 ): AmbiguousItem[] {
   const results: AmbiguousItem[] = [];
@@ -433,7 +490,6 @@ export function scanAmbiguousCharacters(
 
     for (const ch of chapters) {
       const orig = ch.originalText;
-      const conv = ch.convertedText;
       if (!orig.includes(rule.simplified)) continue;
 
       let searchIdx = 0;
@@ -444,15 +500,24 @@ export function scanAmbiguousCharacters(
         if (examples.length < maxExamplesPerChar) {
           const start = Math.max(0, idx - 12);
           const end = Math.min(orig.length, idx + 14);
-          const beforeSnippet = orig.slice(start, end).replace(/\s+/g, ' ').trim();
-          // Approximate corresponding slice in converted text (length is usually identical or very close)
-          const convStart = Math.max(0, Math.min(conv.length, start));
-          const convEnd = Math.max(convStart, Math.min(conv.length, end));
-          const afterSnippet = conv.slice(convStart, convEnd).replace(/\s+/g, ' ').trim();
+          const rawWindow = orig.slice(start, end);
+          const beforeSnippet = rawWindow.replace(/\s+/g, ' ').trim();
+
+          // Convert the exact context window so before/after never drift even when phrase lengths differ
+          let afterSnippet: string;
+          if (convertSnippet) {
+            afterSnippet = convertSnippet(rawWindow).replace(/\s+/g, ' ').trim();
+          } else {
+            const conv = ch.convertedText ?? orig;
+            const convStart = Math.max(0, Math.min(conv.length, start));
+            const convEnd = Math.max(convStart, Math.min(conv.length, end));
+            afterSnippet = conv.slice(convStart, convEnd).replace(/\s+/g, ' ').trim();
+          }
+
           examples.push({
             chapterTitle: ch.title,
             before: (start > 0 ? '…' : '') + beforeSnippet + (end < orig.length ? '…' : ''),
-            after: (convStart > 0 ? '…' : '') + afterSnippet + (convEnd < conv.length ? '…' : ''),
+            after: (start > 0 ? '…' : '') + afterSnippet + (end < orig.length ? '…' : ''),
           });
         }
         searchIdx = idx + 1;

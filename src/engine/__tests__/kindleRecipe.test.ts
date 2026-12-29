@@ -9,10 +9,11 @@ import {
 } from '../converter.ts';
 import {
   convertBook,
+  convertXmlTextNodes,
   loadEpubFromBuffer,
   loadTxtFromBuffer,
 } from '../epubProcessor.ts';
-import { inspectOpfXml } from '../kindleRecipe.ts';
+import { detectExistingVerticalCss, inspectOpfXml } from '../kindleRecipe.ts';
 import { SAMPLE_TXT_CONTENT } from '../sampleBook.ts';
 import type { ConversionOptions } from '../../types.ts';
 
@@ -312,4 +313,97 @@ describe('Kindle Vertical EPUB Recipe (spine rtl + horizontal-rl meta + zh-hant 
     expect(ch1).toContain('軟體');
     expect(ch1).toContain('「外頭雨這麼大');
   });
+
+  it('supports both Simplified (pre-OpenCC) and Traditional (post-OpenCC) custom dictionary rules', () => {
+    const dict = parseCustomDictionary('范闲>范閑\n头发>頭毛\n網際網路>互聯網');
+    const conv = convertTextPipeline('范闲在互联网上聊头发', {
+      convertToTraditional: true,
+      useTaiwanPhrases: true,
+      convertTaiwanPunctuation: false,
+      punctuation: {
+        convertQuotes: false,
+        normalizeEllipsisAndDash: false,
+        convertHalfwidthInCjk: false,
+        trimExtraSpaces: false,
+      },
+      customDict: dict,
+    });
+    expect(conv.text).toBe('范閑在互聯網上聊頭毛');
+    expect(conv.customDictHits).toBe(3);
+  });
+
+  it('keeps ambiguous character examples aligned even after length-changing phrase conversions', () => {
+    const longPrefix = '互联网笔记本电脑软件视频信息'.repeat(10);
+    const orig = `${longPrefix}他突然发现头发上有干面。`;
+    const cfg = {
+      convertToTraditional: true,
+      useTaiwanPhrases: true,
+      convertTaiwanPunctuation: true,
+      punctuation: {
+        convertQuotes: true,
+        normalizeEllipsisAndDash: true,
+        convertHalfwidthInCjk: true,
+        trimExtraSpaces: true,
+      },
+      customDict: [],
+    };
+    const amb = scanAmbiguousCharacters(
+      [{ title: '測試章', originalText: orig }],
+      (snippet) => convertTextPipeline(snippet, cfg).text,
+    );
+    const gan = amb.find((a) => a.simplified === '干');
+    expect(gan).toBeDefined();
+    expect(gan!.examples[0].before).toContain('干面');
+    expect(gan!.examples[0].after).toContain('乾麵');
+  });
+
+  it('ignores commented-out vertical-rl in CSS detection and never injects tcy into <title> or <code>', () => {
+    const commentedCss = new Map([['styles.css', '/* writing-mode: vertical-rl; */\nbody { margin: 0; }']]);
+    expect(detectExistingVerticalCss(commentedCss, new Map()).hasVerticalCss).toBe(false);
+
+    const xhtml = `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN" lang="zh-CN">
+<head><title>第24章 软件</title></head>
+<body><p>第24章 <code>12</code></p></body>
+</html>`;
+
+    const res = convertXmlTextNodes(
+      xhtml,
+      {
+        convertToTraditional: true,
+        useTaiwanPhrases: true,
+        convertTaiwanPunctuation: false,
+        punctuation: {
+          convertQuotes: false,
+          normalizeEllipsisAndDash: false,
+          convertHalfwidthInCjk: false,
+          trimExtraSpaces: false,
+        },
+        customDict: [],
+      },
+      { targetLanguage: 'zh-hant', wrapTateChuYoko: true },
+    );
+
+    expect(res.xml).toContain('<title>第24章 軟體</title>');
+    expect(res.xml).toContain('<code>12</code>');
+    expect(res.xml).toContain('<p>第<span class="tcy">24</span>章');
+  });
+
+  it('does not inject undefined .tcy spans when source EPUB vertical CSS is kept untouched', async () => {
+    const originalCss = `html { writing-mode: vertical-rl; }\n`;
+    const buf = await createTestEpubBuffer({
+      verticalCss: true,
+      originalCssContent: originalCss,
+      originalLang: 'zh-CN',
+      originalSpineDir: 'rtl',
+    });
+    const loaded = await loadEpubFromBuffer(buf, 'vertical_keep_css.epub');
+    const result = await convertBook(loaded, defaultOptions());
+    const outZip = await JSZip.loadAsync(await result.blob.arrayBuffer());
+    const outCh1 = await outZip.file('OEBPS/text/ch1.xhtml')!.async('string');
+
+    expect(outCh1).toContain('24 hours');
+    expect(outCh1).not.toContain('<span class="tcy">');
+  });
 });
+
